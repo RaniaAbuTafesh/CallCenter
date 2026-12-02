@@ -241,6 +241,8 @@ function buildClient(iceServers) {
         if (s === "ready") setState("ready");
       },
       onBotReady: () => {
+        // Tell the bot which language the page shows, so it greets in it.
+        try { client?.sendClientMessage("ui-lang", { lang: getLang() }); } catch { /* ignore */ }
         setState("ready");
         startTimer();
         addMessage("system", L("تم الاتصال", "Connected"));
@@ -308,8 +310,7 @@ async function startCall() {
 
   try {
     client = buildClient(await loadIceServers());
-    // The bot greets in the language the page is showing.
-    await client.connect({ webrtcRequestParams: { endpoint: OFFER_ENDPOINT, requestData: { lang: getLang() } } });
+    await client.connect({ webrtcRequestParams: { endpoint: OFFER_ENDPOINT } });
   } catch (err) {
     console.error(err);
     const name = err?.name || "";

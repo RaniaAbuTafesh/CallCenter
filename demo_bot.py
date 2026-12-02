@@ -530,9 +530,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         return False
 
     screen = ScreenBridge()
-    body = getattr(runner_args, "body", None)
-    if isinstance(body, dict) and body.get("lang") in ("ar", "en"):
-        screen.lang = body["lang"]
     tools = [log_unanswered_question, *build_screen_tools(screen, post_booking)]
 
     if AI_PROVIDER == "gemini":
@@ -633,9 +630,15 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         if message.type == "ui-result":
             screen.resolve(message.data)
         elif message.type == "ui-lang":
-            # The caller pressed the language toggle during the call.
             lang = (message.data or {}).get("lang")
-            if lang in ("ar", "en") and lang != screen.lang:
+            if lang not in ("ar", "en"):
+                return
+            if not greeted.is_set():
+                # First message from the page: greet in the language it shows.
+                screen.lang = lang
+                await greet()
+            elif lang != screen.lang:
+                # The caller pressed the language toggle during the call.
                 screen.lang = lang
                 context.add_message({
                     "role": "developer",
@@ -646,9 +649,12 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(worker)
 
-    @transport.event_handler("on_client_connected")
-    async def on_client_connected(transport, client):
-        logger.info("Browser connected")
+    greeted = asyncio.Event()
+
+    async def greet():
+        if greeted.is_set():
+            return
+        greeted.set()
         context.add_message(
             {
                 "role": "developer",
@@ -660,6 +666,18 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             }
         )
         await worker.queue_frames([LLMRunFrame()])
+
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(transport, client):
+        logger.info("Browser connected")
+
+        # The page sends its language ("ui-lang") as soon as the bot is ready;
+        # if it never does (e.g. the stock /client/ page), greet in Arabic.
+        async def greet_fallback():
+            await asyncio.sleep(3)
+            await greet()
+
+        asyncio.create_task(greet_fallback())
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
