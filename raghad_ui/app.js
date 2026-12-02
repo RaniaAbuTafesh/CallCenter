@@ -188,7 +188,7 @@ function onBotText(text) {
   userEl = null;
   if (botEl && els.transcript.lastElementChild === botEl) {
     // Some servers send a sentence and then the same text again; skip the repeat.
-    if (botEl.querySelector(".bubble").textContent.trim().endsWith(text.trim())) return;
+    if (botEl.querySelector(".bubble").textContent.includes(text.trim())) return;
     appendTo(botEl, text);
   }
   else botEl = addMessage("bot", text);
