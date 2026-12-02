@@ -13,6 +13,7 @@ import {
   CATEGORIES, PRODUCTS, CENTERS, PHARMACY_AREAS,
   BOOKING_FIELDS, BOOKING_REQUIRED, bestMatch,
 } from "./site-data.js";
+import { getLang, setLang, pick } from "./i18n.js";
 
 /**
  * Make sure the user is looking at `screen`. Every tool calls this first,
@@ -42,7 +43,14 @@ const CATEGORY_SECTION = { aminotherapy_care: "amino-care", bath_packages: "bath
 const AMINO_SECTION = { about: "amino-about", steps: "amino-steps", prices: "amino-prices", branches: "amino-branches", booking: "booking" };
 
 const missingRequired = (fields) =>
-  BOOKING_REQUIRED.filter((k) => !String(fields[k] || "").trim()).map((k) => BOOKING_FIELDS.find((f) => f.key === k).label);
+  BOOKING_REQUIRED.filter((k) => !String(fields[k] || "").trim()).map((k) => pick(BOOKING_FIELDS.find((f) => f.key === k), "label"));
+
+/** Match free text (Arabic or English) against items that have an Arabic and an English name. */
+function matchBoth(text, items, arKey, enKey) {
+  const a = bestMatch(text, items, arKey);
+  const e = bestMatch(text, items, enKey);
+  return e.score > a.score ? e : a;
+}
 
 export const TOOLS = {
   show_product_category({ category }) {
@@ -51,23 +59,25 @@ export const TOOLS = {
     if (!cat) return { shown: false, reason: "unknown_category" };
     const navigated = showSection("products", id);
     return {
-      shown: true, navigated, category: cat.title,
+      shown: true, navigated, category: pick(cat, "title"),
       in_stock: cat.items.filter((i) => !i.out).length,
     };
   },
 
   show_product({ product }) {
-    const { item, score } = bestMatch(product, PRODUCTS);
+    const { item, score } = matchBoth(product, PRODUCTS, "name", "en");
     if (!item || score < 30) {
-      const near = PRODUCTS.map((p) => ({ p, s: bestMatch(product, [p]).score }))
-        .sort((a, b) => b.s - a.s).slice(0, 3).filter((x) => x.s > 0).map((x) => x.p.name);
+      const near = PRODUCTS.map((p) => ({ p, s: matchBoth(product, [p], "name", "en").score }))
+        .sort((a, b) => b.s - a.s).slice(0, 3).filter((x) => x.s > 0).map((x) => (getLang() === "en" ? x.p.en : x.p.name));
       return { shown: false, found: false, closest: near };
     }
     const { navigated } = ensureScreen("products");
     // Single the card out; the page scrolls it to the middle of the screen.
     setState({ spotlightId: item.id, focusSectionId: null });
     return {
-      shown: true, navigated, found: true, name: item.name, category: item.categoryTitle,
+      shown: true, navigated, found: true,
+      name: getLang() === "en" ? item.en : item.name,
+      category: getLang() === "en" ? item.categoryTitleEn : item.categoryTitle,
       price: item.price, was: item.was ?? null, out_of_stock: !!item.out,
     };
   },
@@ -89,10 +99,10 @@ export const TOOLS = {
     const text = String(area || "").trim();
     if (text) {
       const targets = [
-        ...CENTERS.map((c) => ({ id: c.id, name: `${c.area} ${c.name}`, label: c.name, kind: "center" })),
-        ...PHARMACY_AREAS.map((a) => ({ id: a.id, name: a.area, label: a.area, kind: "pharmacies", count: a.items.length })),
+        ...CENTERS.map((c) => ({ id: c.id, name: `${c.area} ${c.name}`, en: `${c.areaEn} ${c.nameEn}`, label: pick(c, "name"), kind: "center" })),
+        ...PHARMACY_AREAS.map((a) => ({ id: a.id, name: a.area, en: a.areaEn, label: pick(a, "area"), kind: "pharmacies", count: a.items.length })),
       ];
-      const { item, score } = bestMatch(text, targets);
+      const { item, score } = matchBoth(text, targets, "name", "en");
       if (item && score >= 30) {
         const { navigated } = ensureScreen("branches");
         setState({ spotlightId: item.id, focusSectionId: null });
@@ -107,6 +117,12 @@ export const TOOLS = {
     const id = section === "founder" ? "founder" : "story";
     const navigated = showSection("about", id);
     return { shown: true, navigated, section: id };
+  },
+
+  set_screen_language({ language }) {
+    const lang = language === "en" ? "en" : "ar";
+    const changed = setLang(lang);
+    return { shown: true, changed, lang };
   },
 
   go_to_home() {
@@ -164,6 +180,7 @@ export function handleServerMessage(data, client) {
   try {
     const fn = TOOLS[msg.tool];
     result = fn ? fn(msg.args || {}) : { error: `unknown tool ${msg.tool}` };
+    result = { ...result, lang: getLang() };
   } catch (e) {
     console.error("[ui-tools]", e);
     result = { error: String(e?.message || e) };

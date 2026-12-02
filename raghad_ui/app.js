@@ -6,6 +6,9 @@ import { SmallWebRTCTransport } from "https://esm.sh/@pipecat-ai/small-webrtc-tr
 
 import { startRouter } from "./router.js";
 import { handleServerMessage } from "./ui-tools.js";
+import { L, S, getLang, setLang, onLangChange, applyDocument } from "./i18n.js";
+
+applyDocument();
 
 const OFFER_ENDPOINT = "/api/offer";
 
@@ -41,24 +44,24 @@ const els = {
 };
 
 // Short label for the header pill.
-const STATUS_TEXT = {
-  idle: "غير متصل",
-  connecting: "جاري الاتصال",
-  ready: "متصل",
-  listening: "متصل",
-  speaking: "متصل",
-  error: "انقطع الاتصال",
-};
+const STATUS_TEXT = () => ({
+  idle: L("غير متصل", "Offline"),
+  connecting: L("جاري الاتصال", "Connecting"),
+  ready: L("متصل", "Connected"),
+  listening: L("متصل", "Connected"),
+  speaking: L("متصل", "Connected"),
+  error: L("انقطع الاتصال", "Disconnected"),
+});
 
 // Larger line under the drop.
-const VOICE_TEXT = {
-  idle: 'اضغطي "ابدأ المكالمة" وابدئي الحكي',
-  connecting: "لحظة، عم نوصلك بالمساعدة…",
-  ready: "تفضّلي، عم بسمعك",
-  listening: "عم بسمعك…",
-  speaking: "المساعدة بتحكي",
-  error: "ما زبط الاتصال، جرّبي كمان مرة",
-};
+const VOICE_TEXT = () => ({
+  idle: L('اضغطي "ابدأ المكالمة" وابدئي الحكي', 'Press "Start call" and start talking'),
+  connecting: L("لحظة، عم نوصلك بالمساعدة…", "One moment, connecting you…"),
+  ready: L("تفضّلي، عم بسمعك", "Go ahead, I'm listening"),
+  listening: L("عم بسمعك…", "Listening…"),
+  speaking: L("المساعدة بتحكي", "The assistant is speaking"),
+  error: L("ما زبط الاتصال، جرّبي كمان مرة", "Couldn't connect, please try again"),
+});
 
 let client = null;
 let inCall = false;
@@ -72,9 +75,9 @@ const level = { bot: 0, user: 0 };
 function setState(next) {
   state = next;
   els.status.dataset.state = next;
-  els.statusText.textContent = STATUS_TEXT[next] ?? next;
-  els.voiceState.textContent = VOICE_TEXT[next] ?? "";
-  els.dockState.textContent = next === "idle" ? "المساعدة الصوتية" : VOICE_TEXT[next] ?? "";
+  els.statusText.textContent = STATUS_TEXT()[next] ?? next;
+  els.voiceState.textContent = VOICE_TEXT()[next] ?? "";
+  els.dockState.textContent = next === "idle" ? S("dock.title") : VOICE_TEXT()[next] ?? "";
   els.dock.dataset.state = next;
 }
 
@@ -103,11 +106,11 @@ function setInCall(on) {
   inCall = on;
   document.body.classList.toggle("in-call", on);
   els.call.setAttribute("aria-pressed", String(on));
-  els.callLabel.textContent = on ? "إنهاء المكالمة" : "ابدأ المكالمة";
+  els.callLabel.textContent = on ? L("إنهاء المكالمة", "End call") : L("ابدأ المكالمة", "Start call");
   refreshHeroButton();
   els.dockCall.setAttribute("aria-pressed", String(on));
-  els.dockCall.setAttribute("aria-label", on ? "إنهاء المكالمة" : "ابدأ المكالمة");
-  if (!on) els.dockLine.textContent = "اضغطي لتشوفي المحادثة";
+  els.dockCall.setAttribute("aria-label", on ? L("إنهاء المكالمة", "End call") : L("ابدأ المكالمة", "Start call"));
+  if (!on) els.dockLine.textContent = S("dock.hint");
   els.mic.disabled = !on;
   if (!on) setMicUI(true);
 }
@@ -115,12 +118,12 @@ function setInCall(on) {
 // The hero button lives in the home page, which is re-rendered on every visit.
 function refreshHeroButton() {
   document.querySelectorAll('[data-action="call"]').forEach((b) => b.classList.toggle("is-live", inCall));
-  document.querySelectorAll('[data-call-label="hero"]').forEach((l) => (l.textContent = inCall ? "إنهاء المكالمة" : "احكي مع المساعدة الآن"));
+  document.querySelectorAll('[data-call-label="hero"]').forEach((l) => (l.textContent = inCall ? L("إنهاء المكالمة", "End call") : L("احكي مع المساعدة الآن", "Talk to the assistant")));
 }
 
 function setMicUI(on) {
   els.mic.setAttribute("aria-checked", String(on));
-  els.micLabel.textContent = on ? "المايك شغّال" : "المايك مسكّر";
+  els.micLabel.textContent = on ? L("المايك شغّال", "Mic on") : L("المايك مسكّر", "Mic off");
 }
 
 function showError(text) {
@@ -143,7 +146,7 @@ function addMessage(role, text, extraClass = "") {
   if (role !== "system") {
     const who = document.createElement("span");
     who.className = "who";
-    who.textContent = role === "user" ? "أنتِ" : "مساعدة رغد";
+    who.textContent = role === "user" ? L("أنتِ", "You") : L("مساعدة رغد", "Raghad assistant");
     li.appendChild(who);
   }
   const bubble = document.createElement("div");
@@ -240,7 +243,7 @@ function buildClient(iceServers) {
       onBotReady: () => {
         setState("ready");
         startTimer();
-        addMessage("system", "تم الاتصال");
+        addMessage("system", L("تم الاتصال", "Connected"));
       },
       onDisconnected: () => endCallUI(),
       onTrackStarted: (track, participant) => {
@@ -287,7 +290,7 @@ function buildClient(iceServers) {
 
       onError: (msg) => {
         const text = msg?.data?.message || msg?.data?.error || "";
-        showError(text ? `خطأ من البوت: ${text}` : "صار خطأ من البوت. شوفي نافذة PowerShell للتفاصيل.");
+        showError(text ? `${L("خطأ من البوت:", "Bot error:")} ${text}` : L("صار خطأ من البوت. شوفي نافذة PowerShell للتفاصيل.", "The bot reported an error."));
       },
     },
   });
@@ -305,15 +308,17 @@ async function startCall() {
 
   try {
     client = buildClient(await loadIceServers());
-    await client.connect({ webrtcRequestParams: { endpoint: OFFER_ENDPOINT } });
+    // The bot greets in the language the page is showing.
+    await client.connect({ webrtcRequestParams: { endpoint: OFFER_ENDPOINT, requestData: { lang: getLang() } } });
   } catch (err) {
     console.error(err);
     const name = err?.name || "";
-    let text = "ما قدرنا نتصل بالبوت. تأكدي إن نافذة PowerShell شغّالة وجرّبي كمان مرة.";
+    let text = L("ما قدرنا نتصل بالبوت. جرّبي كمان مرة.", "We couldn't reach the assistant. Please try again.");
     if (name === "NotAllowedError" || /permission/i.test(String(err))) {
-      text = "المتصفح منع الميكروفون. اسمحي للموقع يستخدم الميكروفون من أيقونة القفل جنب العنوان، وبعدين جرّبي كمان مرة.";
+      text = L("المتصفح منع الميكروفون. اسمحي للموقع يستخدم الميكروفون من أيقونة القفل جنب العنوان، وبعدين جرّبي كمان مرة.",
+        "The browser blocked the microphone. Allow it from the lock icon next to the address, then try again.");
     } else if (name === "NotFoundError") {
-      text = "ما في ميكروفون موصول بالجهاز. وصّلي ميكروفون وجرّبي كمان مرة.";
+      text = L("ما في ميكروفون موصول بالجهاز. وصّلي ميكروفون وجرّبي كمان مرة.", "No microphone found. Connect one and try again.");
     }
     showError(text);
     await safeDisconnect();
@@ -331,7 +336,7 @@ async function safeDisconnect() {
 }
 
 function endCallUI(nextState = "idle") {
-  if (inCall) addMessage("system", "انتهت المكالمة");
+  if (inCall) addMessage("system", L("انتهت المكالمة", "Call ended"));
   setInCall(false);
   stopTimer();
   setState(nextState);
@@ -404,6 +409,21 @@ startRouter({
     }
     refreshHeroButton(); // the canvas re-measures itself via its ResizeObserver
   },
+});
+
+// ---------------------------------------------------------------- Language
+// The toggle (and the voice tool set_screen_language) switch the whole site.
+// If a call is live, tell the bot so it answers in the new language.
+$("lang-btn").addEventListener("click", () => {
+  setLang(getLang() === "en" ? "ar" : "en");
+  if (inCall) {
+    try { client?.sendClientMessage("ui-lang", { lang: getLang() }); } catch { /* ignore */ }
+  }
+});
+onLangChange(() => {
+  setState(state);
+  setInCall(inCall);
+  setMicUI(client ? client.isMicEnabled !== false : true);
 });
 
 // Test hook (only with ?debug in the URL): type to the bot instead of speaking.

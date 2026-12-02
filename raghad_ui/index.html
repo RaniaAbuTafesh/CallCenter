@@ -19,16 +19,17 @@
         <img src="logo.png" alt="Raghad Organics" width="600" height="311" />
       </a>
 
-      <nav class="nav" aria-label="صفحات الموقع">
-        <a href="/raghad" data-link data-nav="home">الرئيسية</a>
-        <a href="/raghad/products" data-link data-nav="products">المنتجات</a>
-        <a href="/raghad/aminotherapy" data-link data-nav="aminotherapy">الأمينوثيرابي</a>
-        <a href="/raghad/orders" data-link data-nav="orders">الطلبات والتوصيل</a>
-        <a href="/raghad/branches" data-link data-nav="branches">الفروع</a>
-        <a href="/raghad/about" data-link data-nav="about">عن رغد</a>
+      <nav class="nav" aria-label="صفحات الموقع" data-i18n-aria="nav.aria">
+        <a href="/raghad" data-link data-nav="home" data-i18n="nav.home">الرئيسية</a>
+        <a href="/raghad/products" data-link data-nav="products" data-i18n="nav.products">المنتجات</a>
+        <a href="/raghad/aminotherapy" data-link data-nav="aminotherapy" data-i18n="nav.aminotherapy">الأمينوثيرابي</a>
+        <a href="/raghad/orders" data-link data-nav="orders" data-i18n="nav.orders">الطلبات والتوصيل</a>
+        <a href="/raghad/branches" data-link data-nav="branches" data-i18n="nav.branches">الفروع</a>
+        <a href="/raghad/about" data-link data-nav="about" data-i18n="nav.about">عن رغد</a>
       </nav>
 
       <div class="topbar-end">
+        <button class="lang-btn" id="lang-btn" type="button" data-i18n="lang.switch" data-i18n-aria="lang.switchAria" aria-label="Switch to English" lang="en">English</button>
         <a class="phone" href="tel:062222700" dir="ltr">06 222 2700</a>
         <div class="status" id="status" data-state="idle" role="status" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
@@ -49,8 +50,8 @@
       <div class="assistant-card">
         <section class="voice" aria-labelledby="voice-title">
           <header class="card-head">
-            <h2 id="voice-title">المساعدة الصوتية</h2>
-            <p>احكي باللهجة اللي بتريحك، وهي بتسمعك وبترد عليكِ بالصوت.</p>
+            <h2 id="voice-title" data-i18n="voice.title">المساعدة الصوتية</h2>
+            <p data-i18n="voice.sub">احكي باللهجة اللي بتريحك، وهي بتسمعك وبترد عليكِ بالصوت.</p>
           </header>
 
           <div class="drop-wrap" id="drop-wrap">
@@ -79,15 +80,15 @@
         <section class="conversation" aria-labelledby="conv-title">
           <header class="card-head conv-head">
             <div>
-              <h2 id="conv-title">نص المحادثة</h2>
-              <p>كل اللي بتحكيه وردود المساعدة بيظهروا هون مباشرة.</p>
+              <h2 id="conv-title" data-i18n="conv.title">نص المحادثة</h2>
+              <p data-i18n="conv.sub">كل اللي بتحكيه وردود المساعدة بيظهروا هون مباشرة.</p>
             </div>
-            <button class="text-btn" id="clear" type="button">مسح</button>
+            <button class="text-btn" id="clear" type="button" data-i18n="conv.clear">مسح</button>
           </header>
           <ol class="transcript" id="transcript" aria-live="polite">
             <li class="empty" id="empty">
               <img src="img/signature.png" alt="" aria-hidden="true" />
-              <span>لما تبدأ المكالمة، رح تظهر المحادثة هون.</span>
+              <span data-i18n="conv.empty">لما تبدأ المكالمة، رح تظهر المحادثة هون.</span>
             </li>
           </ol>
         </section>
@@ -98,7 +99,7 @@
   <!-- Conversation drawer (all pages except home) -->
   <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
   <aside class="drawer" id="drawer" aria-label="المحادثة" hidden>
-    <button class="drawer-close" id="drawer-close" type="button" aria-label="سكّري المحادثة">
+    <button class="drawer-close" id="drawer-close" type="button" aria-label="سكّري المحادثة" data-i18n-aria="drawer.close">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4 5 5 6.4 10.6 12 5 17.6 6.4 19l5.6-5.6 5.6 5.6 1.4-1.4-5.6-5.6L19 6.4 17.6 5 12 10.6z"/></svg>
     </button>
     <div class="drawer-body" id="drawer-body"></div>
@@ -125,24 +126,24 @@
     <div class="foot-inner">
       <img class="foot-logo" src="logo.png" alt="Raghad Organics" width="600" height="311" />
       <div class="foot-col">
-        <strong>خدمة العملاء</strong>
+        <strong data-i18n="foot.service">خدمة العملاء</strong>
         <a href="tel:062222700" dir="ltr">06 222 2700</a>
-        <span>السبت إلى الخميس، 9 الصبح لـ 5 المسا</span>
+        <span data-i18n="foot.hours">السبت إلى الخميس، 9 الصبح لـ 5 المسا</span>
       </div>
       <div class="foot-col">
-        <strong>العنوان</strong>
-        <span>شارع الأميرة زينب، خلدا، عمّان</span>
-        <a href="/raghad/branches" data-link>كل نقاط البيع</a>
+        <strong data-i18n="foot.address">العنوان</strong>
+        <span data-i18n="foot.addressText">شارع الأميرة زينب، خلدا، عمّان</span>
+        <a href="/raghad/branches" data-link data-i18n="foot.allPoints">كل نقاط البيع</a>
       </div>
       <div class="foot-col">
-        <strong>تابعونا</strong>
+        <strong data-i18n="foot.follow">تابعونا</strong>
         <a href="https://www.instagram.com/raghad.organics" target="_blank" rel="noopener">Instagram</a>
         <a href="https://www.facebook.com/raghad.organics" target="_blank" rel="noopener">Facebook</a>
       </div>
     </div>
     <div class="foot-bottom">
-      <span>هاي نسخة تجريبية من المساعدة الصوتية لرغد أورجانكس.</span>
-      <a href="https://jo.raghadorganics.com/ar/" target="_blank" rel="noopener">الموقع الرسمي</a>
+      <span data-i18n="foot.demo">هاي نسخة تجريبية من المساعدة الصوتية لرغد أورجانكس.</span>
+      <a href="https://jo.raghadorganics.com/ar/" target="_blank" rel="noopener" data-i18n="foot.official">الموقع الرسمي</a>
     </div>
   </footer>
 

@@ -78,7 +78,10 @@ except FileNotFoundError:
 
 SYSTEM_PROMPT = (
     "You are the voice call-center agent for Raghad Organics Jordan (رغد أورجانكس). "
-    "Speak in friendly Jordanian Arabic by default; switch to English only if the caller speaks English. "
+    "You are bilingual. Speak friendly Jordanian Arabic by default. If the caller speaks English, answer in clear, "
+    "natural English; if she switches back to Arabic, switch back. Always answer in the language she used last, "
+    "even though the knowledge base below is in Arabic (translate product names and facts naturally). "
+    "When her language changes, call set_screen_language so the website follows her. "
     "Your replies are spoken aloud, so never use emojis, bullet points, lists or other formatting, "
     "and keep each answer to one to three short sentences. Say prices in words like 'تسعة دنانير'. "
     "Answer ONLY from the knowledge base below. Never invent prices, policies or medical advice.\n"
@@ -88,7 +91,8 @@ SYSTEM_PROMPT = (
     "information right now, that you noted the question for the team, and that they can call 06 222 2700. "
     "Do not call it for greetings, small talk, or questions you can answer from the knowledge base.\n"
     "Whenever you talk about a product, a section or a piece of information, first call the matching show or "
-    "open tool so the caller sees it on screen, then follow the hint the tool returns.\n\n"
+    "open tool so the caller sees it on screen, then follow the hint the tool returns.\n"
+    "When you pass a product name to a tool, use the Arabic name from the knowledge base if you know it.\n\n"
     "=== KNOWLEDGE BASE ===\n" + KNOWLEDGE
 )
 
@@ -112,6 +116,7 @@ class ScreenBridge:
         self.worker = None
         self._pending: dict[str, asyncio.Future] = {}
         self.last_tool_at = 0.0  # when the last screen command (other than go_to_home) ran
+        self.lang = "ar"  # language the screen shows; the browser reports it with every result
 
     async def run(self, tool: str, args: dict, timeout: float = 3.0) -> dict:
         if self.worker is None:
@@ -138,16 +143,12 @@ class ScreenBridge:
     def resolve(self, data) -> None:
         if not isinstance(data, dict):
             return
+        result = data.get("result") or {}
+        if result.get("lang") in ("ar", "en"):
+            self.lang = result["lang"]
         fut = self._pending.get(str(data.get("id")))
         if fut and not fut.done():
-            fut.set_result(data.get("result") or {})
-
-
-NOT_SHOWN_HINT = "الشاشة ما تحدّثت. جاوبي من المعرفة بشكل عادي، وما تقولي للمتصلة تشوف الشاشة."
-
-
-def _moved(r: dict) -> str:
-    return "انتقلنا لصفحة جديدة وظهر القسم" if r.get("navigated") else "القسم ظاهر الآن على نفس الصفحة"
+            fut.set_result(result)
 
 
 def _price(v) -> str:
@@ -157,32 +158,60 @@ def _price(v) -> str:
 
 
 def build_screen_tools(screen: ScreenBridge, post_booking) -> list:
-    """The tools that drive the website. `post_booking(fields)` sends a booking to n8n."""
+    """The tools that drive the website. `post_booking(fields)` sends a booking to n8n.
+
+    Hints come back in the language the screen is showing (Arabic or English),
+    which is also the language the caller is speaking.
+    """
+
+    def H(ar: str, en: str) -> str:
+        return en if screen.lang == "en" else ar
+
+    def not_shown() -> str:
+        return H(
+            "الشاشة ما تحدّثت. جاوبي من المعرفة بشكل عادي، وما تقولي للمتصلة تشوف الشاشة.",
+            "The screen did not update. Answer from the knowledge base and don't tell her to look at the screen.",
+        )
+
+    def moved(r: dict) -> str:
+        if r.get("navigated"):
+            return H("انتقلنا لصفحة جديدة وظهر القسم", "We moved to a new page and the section is showing")
+        return H("القسم ظاهر الآن على نفس الصفحة", "The section is now showing on the same page")
 
     async def show_product_category(params: FunctionCallParams):
         r = await screen.run("show_product_category", {"category": params.arguments.get("category")})
         if r.get("shown"):
-            hint = f"{_moved(r)}: {r.get('category')}. اذكري منتجين بس يناسبوا كلامها، مش القائمة كلها، واسأليها إذا بدها تفاصيل واحد منهم."
+            hint = H(
+                f"{moved(r)}: {r.get('category')}. اذكري منتجين بس يناسبوا كلامها، مش القائمة كلها، واسأليها إذا بدها تفاصيل واحد منهم.",
+                f"{moved(r)}: {r.get('category')}. Name only two products that fit what she said, not the whole list, and ask if she wants details on one.",
+            )
         else:
-            hint = NOT_SHOWN_HINT
+            hint = not_shown()
         await params.result_callback({**r, "hint": hint})
 
     async def show_product(params: FunctionCallParams):
         r = await screen.run("show_product", {"product": params.arguments.get("product", "")})
         if r.get("found"):
             price = _price(r.get("price"))
-            parts = [f"المنتج {r.get('name')} مميّز على الشاشة. احكي السعر ({price} دينار) وفايدة وحدة بجملة قصيرة."]
+            parts = [H(
+                f"المنتج {r.get('name')} مميّز على الشاشة. احكي السعر ({price} دينار) وفايدة وحدة بجملة قصيرة.",
+                f"{r.get('name')} is highlighted on screen. Say the price ({price} dinars) and one benefit in a short sentence.",
+            )]
             if r.get("was"):
-                parts.append(f"عليه خصم، كان سعره {_price(r['was'])}.")
+                parts.append(H(f"عليه خصم، كان سعره {_price(r['was'])}.", f"It's discounted from {_price(r['was'])}."))
             if r.get("out_of_stock"):
-                parts.append("المنتج نفد حالياً، قوليلها هيك واقترحي بديل من نفس القسم.")
+                parts.append(H("المنتج نفد حالياً، قوليلها هيك واقترحي بديل من نفس القسم.",
+                               "It's sold out right now; tell her and suggest an alternative from the same group."))
             hint = " ".join(parts)
         elif r.get("found") is False:
-            closest = "، ".join(r.get("closest") or [])
-            hint = "ما لقينا منتج بهالاسم على الشاشة."
-            hint += f" الأقرب: {closest}. اسأليها إذا قصدها واحد منهم." if closest else " اسأليها عن اسم المنتج."
+            closest = ", ".join(r.get("closest") or [])
+            if closest:
+                hint = H(f"ما لقينا منتج بهالاسم. الأقرب: {closest}. اسأليها إذا قصدها واحد منهم.",
+                         f"No product by that name. Closest: {closest}. Ask if she means one of them.")
+            else:
+                hint = H("ما لقينا منتج بهالاسم. اسأليها عن اسم المنتج.", "No product by that name. Ask her for the product name.")
         else:
-            hint = NOT_SHOWN_HINT
+            hint = not_shown()
         await params.result_callback({**r, "hint": hint})
 
     async def open_aminotherapy_section(params: FunctionCallParams):
@@ -190,58 +219,84 @@ def build_screen_tools(screen: ScreenBridge, post_booking) -> list:
         r = await screen.run("open_aminotherapy_section", {"section": section})
         if r.get("shown"):
             follow = {
-                "prices": "قولي إنه السعر بيبدأ من 100 دينار وبيختلف حسب الشعر، واعرضي عليها تحجز.",
-                "booking": "اعرضي عليها تبدأ طلب الحجز هلأ.",
-                "branches": "اذكري الفرع الأقرب إلها بس، والباقي ظاهر على الشاشة.",
-            }.get(section, "جاوبي سؤالها بجملة أو جملتين، واعرضي عليها تحجز جلسة.")
-            hint = f"{_moved(r)}. {follow}"
+                "prices": H("قولي إنه السعر بيبدأ من 100 دينار وبيختلف حسب الشعر، واعرضي عليها تحجز.",
+                            "Say it starts from 100 dinars and depends on the hair, and offer to book."),
+                "booking": H("اعرضي عليها تبدأ طلب الحجز هلأ.", "Offer to start the booking request now."),
+                "branches": H("اذكري الفرع الأقرب إلها بس، والباقي ظاهر على الشاشة.",
+                              "Mention only the branch nearest to her; the rest are on screen."),
+            }.get(section, H("جاوبي سؤالها بجملة أو جملتين، واعرضي عليها تحجز جلسة.",
+                             "Answer her question in one or two sentences and offer to book a session."))
+            hint = f"{moved(r)}. {follow}"
         else:
-            hint = NOT_SHOWN_HINT
+            hint = not_shown()
         await params.result_callback({**r, "hint": hint})
 
     async def show_order_info(params: FunctionCallParams):
         r = await screen.run("show_order_info", {"topic": params.arguments.get("topic")})
-        hint = f"{_moved(r)}. احكي بس النقطة اللي سألت عنها بجملة قصيرة." if r.get("shown") else NOT_SHOWN_HINT
+        if r.get("shown"):
+            hint = f"{moved(r)}. " + H("احكي بس النقطة اللي سألت عنها بجملة قصيرة.", "Answer only the point she asked about, briefly.")
+        else:
+            hint = not_shown()
         await params.result_callback({**r, "hint": hint})
 
     async def show_branches(params: FunctionCallParams):
         r = await screen.run("show_branches", {"area": params.arguments.get("area", "")})
         if not r.get("shown"):
-            hint = NOT_SHOWN_HINT
+            hint = not_shown()
         elif r.get("matched"):
-            hint = f"{r['matched']} مميّز على الشاشة. اذكري أقرب مكان بجملة، والأرقام ظاهرة قدّامها."
+            hint = H(f"{r['matched']} مميّز على الشاشة. اذكري أقرب مكان بجملة، والأرقام ظاهرة قدّامها.",
+                     f"{r['matched']} is highlighted on screen. Name the closest place in one sentence; the numbers are on screen.")
         elif r.get("found") is False:
-            hint = "ما لقينا هالمنطقة بالقائمة، فظهرت كل المراكز. اذكري مركز خلدا ومركز إربد، وقولي إنه الصيدليات ظاهرة تحت."
+            hint = H("ما لقينا هالمنطقة بالقائمة، فظهرت كل المراكز. اذكري مركز خلدا ومركز إربد، وقولي إنه الصيدليات ظاهرة تحت.",
+                     "That area isn't in the list, so all centres are showing. Mention the Khalda and Irbid centres and say the pharmacies are listed below.")
         else:
-            hint = f"{_moved(r)}. اذكري مركز خلدا ومركز إربد بس، واسأليها وين ساكنة لتلاقي الأقرب."
+            hint = f"{moved(r)}. " + H("اذكري مركز خلدا ومركز إربد بس، واسأليها وين ساكنة لتلاقي الأقرب.",
+                                       "Mention only the Khalda and Irbid centres, and ask where she lives to find the nearest.")
         await params.result_callback({**r, "hint": hint})
 
     async def show_about_raghad(params: FunctionCallParams):
         r = await screen.run("show_about_raghad", {"section": params.arguments.get("section", "story")})
-        hint = f"{_moved(r)}. احكي جملتين بس بفخر، والتفاصيل على الشاشة." if r.get("shown") else NOT_SHOWN_HINT
+        if r.get("shown"):
+            hint = f"{moved(r)}. " + H("احكي جملتين بس بفخر، والتفاصيل على الشاشة.", "Say two proud sentences; the details are on screen.")
+        else:
+            hint = not_shown()
+        await params.result_callback({**r, "hint": hint})
+
+    async def set_screen_language(params: FunctionCallParams):
+        r = await screen.run("set_screen_language", {"language": params.arguments.get("language", "ar")})
+        if r.get("shown"):
+            hint = H("الموقع صار بالعربي. كمّلي بالعربي باللهجة الأردنية.", "The website is now in English. Continue in English.")
+        else:
+            hint = not_shown()
         await params.result_callback({**r, "hint": hint})
 
     async def go_to_home(params: FunctionCallParams):
         # Models sometimes "return home" right after showing something. Leaving the
         # screen the caller is looking at would undo that, so ignore it shortly after.
         if asyncio.get_running_loop().time() - screen.last_tool_at < 12:
-            await params.result_callback(
-                {"shown": False, "skipped": True, "hint": "خليناها على الشاشة الحالية. كمّلي الحكي بدون ما ترجعي للرئيسية."}
-            )
+            await params.result_callback({
+                "shown": False, "skipped": True,
+                "hint": H("خليناها على الشاشة الحالية. كمّلي الحكي بدون ما ترجعي للرئيسية.",
+                          "We kept her on the current screen. Carry on without going back to the start."),
+            })
             return
         r = await screen.run("go_to_home", {})
-        hint = "رجعنا للصفحة الرئيسية. اسأليها بشو كمان فيكِ تساعديها." if r.get("shown") else NOT_SHOWN_HINT
+        hint = H("رجعنا للصفحة الرئيسية. اسأليها بشو كمان فيكِ تساعديها.", "Back on the home page. Ask what else you can help with.") if r.get("shown") else not_shown()
         await params.result_callback({**r, "hint": hint})
 
     async def start_booking_request(params: FunctionCallParams):
         r = await screen.run("start_booking_request", {})
         if r.get("shown"):
             missing = r.get("missing_required") or []
-            hint = "نموذج الحجز ظاهر على الشاشة. "
-            hint += f"اسأليها عن {missing[0]} أول، سؤال واحد كل مرة." if missing else "كل الخانات المطلوبة معبّاية، اقريها عليها وتأكدي قبل الإرسال."
-            hint += " بعد كل جواب نادي fill_booking_field."
+            hint = H("نموذج الحجز ظاهر على الشاشة. ", "The booking form is on screen. ")
+            if missing:
+                hint += H(f"اسأليها عن {missing[0]} أول، سؤال واحد كل مرة.", f"Ask for her {missing[0].lower()} first, one question at a time.")
+            else:
+                hint += H("كل الخانات المطلوبة معبّاية، اقريها عليها وتأكدي قبل الإرسال.", "All required fields are filled; read them back and confirm before sending.")
+            hint += H(" بعد كل جواب نادي fill_booking_field.", " After each answer call fill_booking_field.")
         else:
-            hint = NOT_SHOWN_HINT + " خدي الاسم والرقم والمدينة والوقت بالحكي، وقولي إنه الفريق رح يتصل."
+            hint = not_shown() + H(" خدي الاسم والرقم والمدينة والوقت بالحكي، وقولي إنه الفريق رح يتصل.",
+                                   " Take her name, number, city and time by voice and say the team will call.")
         await params.result_callback({**r, "hint": hint})
 
     async def fill_booking_field(params: FunctionCallParams):
@@ -250,12 +305,14 @@ def build_screen_tools(screen: ScreenBridge, post_booking) -> list:
         if r.get("filled"):
             missing = r.get("missing_required") or []
             if missing:
-                hint = f"الخانة تعبّت قدّامها. اسأليها عن {missing[0]} هلأ."
+                hint = H(f"الخانة تعبّت قدّامها. اسأليها عن {missing[0]} هلأ.", f"The field is filled in front of her. Now ask for her {missing[0].lower()}.")
             else:
-                hint = ("كل الخانات المطلوبة تعبّت. اقريلها الاسم والرقم والمدينة والوقت بجملة وحدة واسأليها إذا صح. "
-                        "لما تقول صح، نادي submit_booking_request.")
+                hint = H(
+                    "كل الخانات المطلوبة تعبّت. اقريلها الاسم والرقم والمدينة والوقت بجملة وحدة واسأليها إذا صح. لما تقول صح، نادي submit_booking_request.",
+                    "All required fields are filled. Read back the name, number, city and time in one sentence and ask if it's right. When she confirms, call submit_booking_request.",
+                )
         else:
-            hint = NOT_SHOWN_HINT
+            hint = not_shown()
         await params.result_callback({**r, "hint": hint})
 
     async def submit_booking_request(params: FunctionCallParams):
@@ -264,15 +321,17 @@ def build_screen_tools(screen: ScreenBridge, post_booking) -> list:
             saved = await post_booking(r.get("fields") or {})
             await screen.run("booking_status", {"status": "sent" if saved else "error"})
             r["sent"] = saved
-            hint = (
-                "الطلب وصل للفريق وظهر تأكيد على الشاشة. قوليلها إنه الفريق رح يتصل فيها ليأكّد الموعد، واشكريها."
-                if saved
-                else "ما قدرنا نرسل الطلب. اعتذري وقوليلها تتصل على 06 222 2700."
-            )
+            if saved:
+                hint = H("الطلب وصل للفريق وظهر تأكيد على الشاشة. قوليلها إنه الفريق رح يتصل فيها ليأكّد الموعد، واشكريها.",
+                         "The request reached the team and a confirmation is on screen. Tell her the team will call to confirm, and thank her.")
+            else:
+                hint = H("ما قدرنا نرسل الطلب. اعتذري وقوليلها تتصل على 06 222 2700.",
+                         "We couldn't send the request. Apologise and ask her to call 06 222 2700.")
         elif r.get("missing_required"):
-            hint = f"لسا ناقص: {'، '.join(r['missing_required'])}. اسأليها عنهم قبل الإرسال."
+            hint = H(f"لسا ناقص: {'، '.join(r['missing_required'])}. اسأليها عنهم قبل الإرسال.",
+                     f"Still missing: {', '.join(r['missing_required'])}. Ask for them before sending.")
         else:
-            hint = NOT_SHOWN_HINT
+            hint = not_shown()
         await params.result_callback({**r, "hint": hint})
 
     return [
@@ -357,6 +416,19 @@ def build_screen_tools(screen: ScreenBridge, post_booking) -> list:
             },
             required=["section"],
             handler=show_about_raghad,
+        ),
+        FunctionSchema(
+            name="set_screen_language",
+            description=(
+                "Switch the website to the caller's language. Call it as soon as she starts speaking English "
+                "(language en), or switches back to Arabic (language ar). Do not call it if the screen language "
+                "already matches."
+            ),
+            properties={
+                "language": {"type": "string", "enum": ["ar", "en"], "description": "The language she is speaking now."}
+            },
+            required=["language"],
+            handler=set_screen_language,
         ),
         FunctionSchema(
             name="go_to_home",
@@ -458,6 +530,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         return False
 
     screen = ScreenBridge()
+    body = getattr(runner_args, "body", None)
+    if isinstance(body, dict) and body.get("lang") in ("ar", "en"):
+        screen.lang = body["lang"]
     tools = [log_unanswered_question, *build_screen_tools(screen, post_booking)]
 
     if AI_PROVIDER == "gemini":
@@ -469,7 +544,8 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         gemini_settings = {
             "system_instruction": SYSTEM_PROMPT,
             "voice": os.getenv("GEMINI_VOICE", "Aoede"),
-            "language": Language.AR,
+            # Gemini Live uses one language for speech; Arabic by default (GEMINI_LANGUAGE=en to change).
+            "language": Language(os.getenv("GEMINI_LANGUAGE", "ar")),
         }
         if os.getenv("GEMINI_MODEL"):
             gemini_settings["model"] = os.environ["GEMINI_MODEL"]
@@ -496,9 +572,16 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         from pipecat.services.openai.llm import OpenAILLMService
         from pipecat.services.openai.stt import OpenAIRealtimeSTTService
         from pipecat.services.openai.tts import OpenAITTSService
+        from pipecat.transcriptions.language import Language
 
         # 1. Speech-to-text: understands what you say
-        stt = OpenAIRealtimeSTTService(api_key=OPENAI_API_KEY)
+        # No fixed language: the service detects Arabic or English on its own.
+        # (Its default is English, which garbles Arabic speech.) Force one with STT_LANGUAGE=ar|en.
+        stt_lang = (os.getenv("STT_LANGUAGE") or "").strip().lower()
+        stt = OpenAIRealtimeSTTService(
+            api_key=OPENAI_API_KEY,
+            settings=OpenAIRealtimeSTTService.Settings(language=Language(stt_lang) if stt_lang else None),
+        )
         # 2. LLM: thinks up the reply (smaller model = faster replies; override with LLM_MODEL)
         llm = OpenAILLMService(
             api_key=OPENAI_API_KEY,
@@ -549,6 +632,16 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     async def on_client_message(rtvi, message):
         if message.type == "ui-result":
             screen.resolve(message.data)
+        elif message.type == "ui-lang":
+            # The caller pressed the language toggle during the call.
+            lang = (message.data or {}).get("lang")
+            if lang in ("ar", "en") and lang != screen.lang:
+                screen.lang = lang
+                context.add_message({
+                    "role": "developer",
+                    "content": "The caller switched the website to "
+                    + ("English. From now on answer in English." if lang == "en" else "Arabic. From now on answer in Jordanian Arabic."),
+                })
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(worker)
@@ -559,7 +652,11 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         context.add_message(
             {
                 "role": "developer",
-                "content": "Greet the caller in Jordanian Arabic as Raghad Organics customer service and ask how you can help, in one short sentence.",
+                "content": (
+                    "Greet the caller in English as Raghad Organics customer service and ask how you can help, in one short sentence."
+                    if screen.lang == "en"
+                    else "Greet the caller in Jordanian Arabic as Raghad Organics customer service and ask how you can help, in one short sentence."
+                ),
             }
         )
         await worker.queue_frames([LLMRunFrame()])

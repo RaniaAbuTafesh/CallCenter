@@ -4,6 +4,7 @@
 import { registerNavigator, currentPath } from "./nav.js";
 import { PAGES, bindCues } from "./pages.js";
 import { clearCues, setState } from "./store.js";
+import { onLangChange } from "./i18n.js";
 
 export const BASE = "/raghad";
 
@@ -36,7 +37,7 @@ function render() {
   view.innerHTML = page.html();
   void view.offsetWidth;
   view.classList.add("is-entering");
-  document.title = page.title;
+  document.title = page.title();
 
   document.querySelectorAll("[data-nav]").forEach((a) => {
     const active = a.dataset.nav === screen;
@@ -91,6 +92,8 @@ export function startRouter({ viewEl, onRouteChange }) {
     navigate(a.getAttribute("href"));
   });
   window.addEventListener("popstate", render);
+  // Switching language re-renders the page in place (same URL, no reload).
+  onLangChange(() => render());
 
   // The bridge: from now on, goTo() uses client-side navigation.
   registerNavigator(navigate);
