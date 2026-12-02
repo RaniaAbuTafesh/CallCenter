@@ -4,6 +4,9 @@
 import { PipecatClient } from "https://esm.sh/@pipecat-ai/client-js@1.16.0";
 import { SmallWebRTCTransport } from "https://esm.sh/@pipecat-ai/small-webrtc-transport@1.11.2?deps=@pipecat-ai/client-js@1.16.0";
 
+import { startRouter } from "./router.js";
+import { handleServerMessage } from "./ui-tools.js";
+
 const OFFER_ENDPOINT = "/api/offer";
 
 const $ = (id) => document.getElementById(id);
@@ -23,9 +26,18 @@ const els = {
   canvas: $("drop"),
   voiceState: $("voice-state"),
   timer: $("timer"),
-  heroCall: $("hero-call"),
-  heroCallLabel: $("hero-call-label"),
-  topics: document.querySelectorAll("[data-topic]"),
+  assistant: $("assistant"),
+  park: $("assistant-park"),
+  dock: $("dock"),
+  dockOpen: $("dock-open"),
+  dockCall: $("dock-call"),
+  dockState: $("dock-state"),
+  dockLine: $("dock-line"),
+  dockTimer: $("dock-timer"),
+  drawer: $("drawer"),
+  drawerBody: $("drawer-body"),
+  drawerClose: $("drawer-close"),
+  backdrop: $("drawer-backdrop"),
 };
 
 // Short label for the header pill.
@@ -62,6 +74,8 @@ function setState(next) {
   els.status.dataset.state = next;
   els.statusText.textContent = STATUS_TEXT[next] ?? next;
   els.voiceState.textContent = VOICE_TEXT[next] ?? "";
+  els.dockState.textContent = next === "idle" ? "المساعدة الصوتية" : VOICE_TEXT[next] ?? "";
+  els.dock.dataset.state = next;
 }
 
 // ---------------------------------------------------------------- Call timer
@@ -70,14 +84,17 @@ function startTimer() {
   stopTimer();
   const started = Date.now();
   els.timer.hidden = false;
+  els.dockTimer.hidden = false;
   const tick = () => {
     const s = Math.floor((Date.now() - started) / 1000);
     els.timer.textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+    els.dockTimer.textContent = els.timer.textContent;
   };
   tick();
   timerId = setInterval(tick, 1000);
 }
 function stopTimer() {
+  els.dockTimer.hidden = true;
   clearInterval(timerId);
   timerId = null;
 }
@@ -87,10 +104,18 @@ function setInCall(on) {
   document.body.classList.toggle("in-call", on);
   els.call.setAttribute("aria-pressed", String(on));
   els.callLabel.textContent = on ? "إنهاء المكالمة" : "ابدأ المكالمة";
-  els.heroCallLabel.textContent = on ? "إنهاء المكالمة" : "احكي مع المساعدة الآن";
-  els.heroCall.classList.toggle("is-live", on);
+  refreshHeroButton();
+  els.dockCall.setAttribute("aria-pressed", String(on));
+  els.dockCall.setAttribute("aria-label", on ? "إنهاء المكالمة" : "ابدأ المكالمة");
+  if (!on) els.dockLine.textContent = "اضغطي لتشوفي المحادثة";
   els.mic.disabled = !on;
   if (!on) setMicUI(true);
+}
+
+// The hero button lives in the home page, which is re-rendered on every visit.
+function refreshHeroButton() {
+  document.querySelectorAll('[data-action="call"]').forEach((b) => b.classList.toggle("is-live", inCall));
+  document.querySelectorAll('[data-call-label="hero"]').forEach((l) => (l.textContent = inCall ? "إنهاء المكالمة" : "احكي مع المساعدة الآن"));
 }
 
 function setMicUI(on) {
@@ -160,6 +185,7 @@ function onBotText(text) {
   userEl = null;
   if (botEl && els.transcript.lastElementChild === botEl) appendTo(botEl, text);
   else botEl = addMessage("bot", text);
+  els.dockLine.textContent = botEl.querySelector(".bubble").textContent;
 }
 
 function resetTranscriptState() {
@@ -252,6 +278,9 @@ function buildClient(iceServers) {
         if (!gotBotOutput) onBotText(d.text);
       },
 
+      // Screen commands from the voice tools (navigate, focus, spotlight, booking form).
+      onServerMessage: (data) => handleServerMessage(data, client),
+
       onError: (msg) => {
         const text = msg?.data?.message || msg?.data?.error || "";
         showError(text ? `خطأ من البوت: ${text}` : "صار خطأ من البوت. شوفي نافذة PowerShell للتفاصيل.");
@@ -321,20 +350,65 @@ async function toggleCall() {
 els.call.addEventListener("click", toggleCall);
 els.dropWrap.addEventListener("click", () => { if (!inCall) toggleCall(); });
 
-// Hero button and topic cards: bring the assistant into view, then call.
+// Hero button and topic cards (they live in the routed home page, so use
+// delegation): bring the assistant into view, then call.
 function goToAssistant() {
-  document.getElementById("assistant").scrollIntoView({ block: "start" });
+  if (els.assistant.parentElement === els.drawerBody) openDrawer();
+  else els.assistant.scrollIntoView({ block: "start" });
 }
-els.heroCall.addEventListener("click", () => {
-  if (!inCall) goToAssistant();
-  toggleCall();
-});
-els.topics.forEach((card) =>
-  card.addEventListener("click", () => {
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest('[data-action="call"], [data-action="call-topic"]');
+  if (!btn) return;
+  if (btn.dataset.action === "call") {
+    if (!inCall) goToAssistant();
+    toggleCall();
+  } else {
     goToAssistant();
     if (!inCall) toggleCall();
-  })
-);
+  }
+});
+
+// ---------------------------------------------------------------- Drawer + dock
+function openDrawer() {
+  els.drawer.hidden = els.backdrop.hidden = false;
+  requestAnimationFrame(() => document.body.classList.add("drawer-open"));
+  scrollDown();
+}
+function closeDrawer() {
+  document.body.classList.remove("drawer-open");
+  els.drawer.hidden = els.backdrop.hidden = true;
+}
+els.dockOpen.addEventListener("click", openDrawer);
+els.dockCall.addEventListener("click", toggleCall);
+els.drawerClose.addEventListener("click", closeDrawer);
+els.backdrop.addEventListener("click", closeDrawer);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+
+// Home shows the full assistant card in the page; every other page gets the
+// compact dock, with the same card (same call, same transcript) in a drawer.
+startRouter({
+  viewEl: $("view"),
+  onRouteChange(screen, view) {
+    const slot = view.querySelector("#assistant-slot");
+    if (screen === "home" && slot) {
+      slot.appendChild(els.assistant);
+      els.dock.hidden = true;
+      closeDrawer();
+    } else {
+      els.drawerBody.appendChild(els.assistant);
+      els.dock.hidden = false;
+    }
+    refreshHeroButton(); // the canvas re-measures itself via its ResizeObserver
+  },
+});
+
+// Test hook (only with ?debug in the URL): type to the bot instead of speaking.
+if (new URLSearchParams(location.search).has("debug")) {
+  window.raghadDebug = {
+    say: (text) => client?.sendText(text, { run_immediately: true, audio_response: true }),
+    get client() { return client; },
+  };
+}
 window.addEventListener("beforeunload", () => { client?.disconnect(); });
 
 // ---------------------------------------------------------------- The logo badge

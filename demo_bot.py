@@ -7,12 +7,15 @@
 # Then open:                http://localhost:7860/  (branded page; stock page at /client/)
 #
 
+import asyncio
 import os
+import uuid
 
 import aiohttp
 from dotenv import load_dotenv
 from loguru import logger
 
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
@@ -57,6 +60,12 @@ N8N_WEBHOOK_URL = os.getenv(
     "N8N_WEBHOOK_URL", "https://n8n.zyndeskjo.com/webhook/raghad-unanswered-question"
 ).strip()
 
+# n8n workflow that stores aminotherapy booking requests made by voice
+# (data table raghad_booking_requests). Override with N8N_BOOKING_WEBHOOK_URL.
+N8N_BOOKING_WEBHOOK_URL = os.getenv(
+    "N8N_BOOKING_WEBHOOK_URL", "https://n8n.zyndeskjo.com/webhook/raghad-booking-request"
+).strip()
+
 # Call-center knowledge base (Raghad Organics). Lives next to this script.
 KNOWLEDGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "raghad_organics_knowledge.txt")
 try:
@@ -77,9 +86,313 @@ SYSTEM_PROMPT = (
     "services, the company) and the answer is NOT in the knowledge base, first call the function "
     "log_unanswered_question once for that question, then tell the caller briefly that you don't have this "
     "information right now, that you noted the question for the team, and that they can call 06 222 2700. "
-    "Do not call it for greetings, small talk, or questions you can answer from the knowledge base.\n\n"
+    "Do not call it for greetings, small talk, or questions you can answer from the knowledge base.\n"
+    "Whenever you talk about a product, a section or a piece of information, first call the matching show or "
+    "open tool so the caller sees it on screen, then follow the hint the tool returns.\n\n"
     "=== KNOWLEDGE BASE ===\n" + KNOWLEDGE
 )
+
+
+# ---------------------------------------------------------------------------
+# Screen tools: the bot moves the caller around the website while it talks.
+#
+# The model only picks a tool and a value from the caller's world (a category,
+# a product name, a topic). The browser (raghad_ui/ui-tools.js) decides whether
+# that needs a page change or just a scroll/spotlight, because only the browser
+# knows which page is on screen. The browser's answer comes back here and is
+# turned into a short `hint` that tells the model what to say next.
+# Tool descriptions never mention pages, paths or URLs.
+# ---------------------------------------------------------------------------
+
+
+class ScreenBridge:
+    """Sends screen commands to the browser over RTVI and waits for the result."""
+
+    def __init__(self):
+        self.worker = None
+        self._pending: dict[str, asyncio.Future] = {}
+
+    async def run(self, tool: str, args: dict, timeout: float = 3.0) -> dict:
+        if self.worker is None:
+            return {"error": "no_screen"}
+        cmd_id = uuid.uuid4().hex[:10]
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[cmd_id] = fut
+        try:
+            await self.worker.rtvi.send_server_message(
+                {"type": "ui-command", "id": cmd_id, "tool": tool, "args": args}
+            )
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            logger.warning(f"Screen command {tool} got no answer from the browser")
+            return {"error": "timeout"}
+        except Exception as e:
+            logger.warning(f"Screen command {tool} failed: {e}")
+            return {"error": str(e)}
+        finally:
+            self._pending.pop(cmd_id, None)
+
+    def resolve(self, data) -> None:
+        if not isinstance(data, dict):
+            return
+        fut = self._pending.get(str(data.get("id")))
+        if fut and not fut.done():
+            fut.set_result(data.get("result") or {})
+
+
+NOT_SHOWN_HINT = "الشاشة ما تحدّثت. جاوبي من المعرفة بشكل عادي، وما تقولي للمتصلة تشوف الشاشة."
+
+
+def _moved(r: dict) -> str:
+    return "انتقلنا لصفحة جديدة وظهر القسم" if r.get("navigated") else "القسم ظاهر الآن على نفس الصفحة"
+
+
+def _price(v) -> str:
+    if v is None:
+        return ""
+    return str(int(v)) if float(v).is_integer() else f"{v:.2f}".rstrip("0")
+
+
+def build_screen_tools(screen: ScreenBridge, post_booking) -> list:
+    """The tools that drive the website. `post_booking(fields)` sends a booking to n8n."""
+
+    async def show_product_category(params: FunctionCallParams):
+        r = await screen.run("show_product_category", {"category": params.arguments.get("category")})
+        if r.get("shown"):
+            hint = f"{_moved(r)}: {r.get('category')}. اذكري منتجين بس يناسبوا كلامها، مش القائمة كلها، واسأليها إذا بدها تفاصيل واحد منهم."
+        else:
+            hint = NOT_SHOWN_HINT
+        await params.result_callback({**r, "hint": hint})
+
+    async def show_product(params: FunctionCallParams):
+        r = await screen.run("show_product", {"product": params.arguments.get("product", "")})
+        if r.get("found"):
+            price = _price(r.get("price"))
+            parts = [f"المنتج {r.get('name')} مميّز على الشاشة. احكي السعر ({price} دينار) وفايدة وحدة بجملة قصيرة."]
+            if r.get("was"):
+                parts.append(f"عليه خصم، كان سعره {_price(r['was'])}.")
+            if r.get("out_of_stock"):
+                parts.append("المنتج نفد حالياً، قوليلها هيك واقترحي بديل من نفس القسم.")
+            hint = " ".join(parts)
+        elif r.get("found") is False:
+            closest = "، ".join(r.get("closest") or [])
+            hint = "ما لقينا منتج بهالاسم على الشاشة."
+            hint += f" الأقرب: {closest}. اسأليها إذا قصدها واحد منهم." if closest else " اسأليها عن اسم المنتج."
+        else:
+            hint = NOT_SHOWN_HINT
+        await params.result_callback({**r, "hint": hint})
+
+    async def open_aminotherapy_section(params: FunctionCallParams):
+        section = params.arguments.get("section")
+        r = await screen.run("open_aminotherapy_section", {"section": section})
+        if r.get("shown"):
+            follow = {
+                "prices": "قولي إنه السعر بيبدأ من 100 دينار وبيختلف حسب الشعر، واعرضي عليها تحجز.",
+                "booking": "اعرضي عليها تبدأ طلب الحجز هلأ.",
+                "branches": "اذكري الفرع الأقرب إلها بس، والباقي ظاهر على الشاشة.",
+            }.get(section, "جاوبي سؤالها بجملة أو جملتين، واعرضي عليها تحجز جلسة.")
+            hint = f"{_moved(r)}. {follow}"
+        else:
+            hint = NOT_SHOWN_HINT
+        await params.result_callback({**r, "hint": hint})
+
+    async def show_order_info(params: FunctionCallParams):
+        r = await screen.run("show_order_info", {"topic": params.arguments.get("topic")})
+        hint = f"{_moved(r)}. احكي بس النقطة اللي سألت عنها بجملة قصيرة." if r.get("shown") else NOT_SHOWN_HINT
+        await params.result_callback({**r, "hint": hint})
+
+    async def show_branches(params: FunctionCallParams):
+        r = await screen.run("show_branches", {"area": params.arguments.get("area", "")})
+        if not r.get("shown"):
+            hint = NOT_SHOWN_HINT
+        elif r.get("matched"):
+            hint = f"{r['matched']} مميّز على الشاشة. اذكري أقرب مكان بجملة، والأرقام ظاهرة قدّامها."
+        elif r.get("found") is False:
+            hint = "ما لقينا هالمنطقة بالقائمة، فظهرت كل المراكز. اذكري مركز خلدا ومركز إربد، وقولي إنه الصيدليات ظاهرة تحت."
+        else:
+            hint = f"{_moved(r)}. اذكري مركز خلدا ومركز إربد بس، واسأليها وين ساكنة لتلاقي الأقرب."
+        await params.result_callback({**r, "hint": hint})
+
+    async def show_about_raghad(params: FunctionCallParams):
+        r = await screen.run("show_about_raghad", {"section": params.arguments.get("section", "story")})
+        hint = f"{_moved(r)}. احكي جملتين بس بفخر، والتفاصيل على الشاشة." if r.get("shown") else NOT_SHOWN_HINT
+        await params.result_callback({**r, "hint": hint})
+
+    async def go_to_home(params: FunctionCallParams):
+        r = await screen.run("go_to_home", {})
+        hint = "رجعنا للصفحة الرئيسية. اسأليها بشو كمان فيكِ تساعديها." if r.get("shown") else NOT_SHOWN_HINT
+        await params.result_callback({**r, "hint": hint})
+
+    async def start_booking_request(params: FunctionCallParams):
+        r = await screen.run("start_booking_request", {})
+        if r.get("shown"):
+            missing = r.get("missing_required") or []
+            hint = "نموذج الحجز ظاهر على الشاشة. "
+            hint += f"اسأليها عن {missing[0]} أول، سؤال واحد كل مرة." if missing else "كل الخانات المطلوبة معبّاية، اقريها عليها وتأكدي قبل الإرسال."
+            hint += " بعد كل جواب نادي fill_booking_field."
+        else:
+            hint = NOT_SHOWN_HINT + " خدي الاسم والرقم والمدينة والوقت بالحكي، وقولي إنه الفريق رح يتصل."
+        await params.result_callback({**r, "hint": hint})
+
+    async def fill_booking_field(params: FunctionCallParams):
+        args = {"field": params.arguments.get("field"), "value": params.arguments.get("value", "")}
+        r = await screen.run("fill_booking_field", args)
+        if r.get("filled"):
+            missing = r.get("missing_required") or []
+            if missing:
+                hint = f"الخانة تعبّت قدّامها. اسأليها عن {missing[0]} هلأ."
+            else:
+                hint = ("كل الخانات المطلوبة تعبّت. اقريلها الاسم والرقم والمدينة والوقت بجملة وحدة واسأليها إذا صح. "
+                        "لما تقول صح، نادي submit_booking_request.")
+        else:
+            hint = NOT_SHOWN_HINT
+        await params.result_callback({**r, "hint": hint})
+
+    async def submit_booking_request(params: FunctionCallParams):
+        r = await screen.run("submit_booking_request", {})
+        if r.get("ready"):
+            saved = await post_booking(r.get("fields") or {})
+            await screen.run("booking_status", {"status": "sent" if saved else "error"})
+            r["sent"] = saved
+            hint = (
+                "الطلب وصل للفريق وظهر تأكيد على الشاشة. قوليلها إنه الفريق رح يتصل فيها ليأكّد الموعد، واشكريها."
+                if saved
+                else "ما قدرنا نرسل الطلب. اعتذري وقوليلها تتصل على 06 222 2700."
+            )
+        elif r.get("missing_required"):
+            hint = f"لسا ناقص: {'، '.join(r['missing_required'])}. اسأليها عنهم قبل الإرسال."
+        else:
+            hint = NOT_SHOWN_HINT
+        await params.result_callback({**r, "hint": hint})
+
+    return [
+        FunctionSchema(
+            name="show_product_category",
+            description=(
+                "Show the caller a whole group of products. Call it when she asks what you have for a type of "
+                "product or a concern (hair, dry or damaged hair, dandruff, hair loss, skin, acne, whitening, body, "
+                "kids, bath sets, Raghad Delicious, coloured lenses, gifts), or asks for a recommendation."
+            ),
+            properties={
+                "category": {
+                    "type": "string",
+                    "enum": ["hair", "aminotherapy_care", "kids", "skin", "body", "bath_packages", "delicious", "lenses", "gifts"],
+                    "description": "The product group that fits what she asked about.",
+                }
+            },
+            required=["category"],
+            handler=show_product_category,
+        ),
+        FunctionSchema(
+            name="show_product",
+            description=(
+                "Point out one specific product on screen. Call it whenever you name, recommend or give the price "
+                "of a particular product, or she asks about one by name."
+            ),
+            properties={
+                "product": {"type": "string", "description": "The product name in Arabic, as in the knowledge base."}
+            },
+            required=["product"],
+            handler=show_product,
+        ),
+        FunctionSchema(
+            name="open_aminotherapy_section",
+            description=(
+                "Show part of the aminotherapy hair-straightening service. Call it when she asks what the session is, "
+                "how it works or how long it takes, how much it costs, where the centres are, or how to book."
+            ),
+            properties={
+                "section": {
+                    "type": "string",
+                    "enum": ["about", "steps", "prices", "branches", "booking"],
+                    "description": "about = what it is and who it suits; steps = how the session goes and how long; "
+                    "prices = cost; branches = where to do it; booking = how to book.",
+                }
+            },
+            required=["section"],
+            handler=open_aminotherapy_section,
+        ),
+        FunctionSchema(
+            name="show_order_info",
+            description=(
+                "Show ordering information. Call it when she asks how long delivery takes or about shipping, "
+                "how she can pay, or about exchanging or returning a product."
+            ),
+            properties={
+                "topic": {"type": "string", "enum": ["delivery", "payment", "returns"], "description": "What she asked about."}
+            },
+            required=["topic"],
+            handler=show_order_info,
+        ),
+        FunctionSchema(
+            name="show_branches",
+            description=(
+                "Show where she can buy the products or visit a centre. Call it when she asks where you are, "
+                "for the nearest branch or pharmacy, or names her area or city."
+            ),
+            properties={
+                "area": {"type": "string", "description": "Her area or city if she said one (in Arabic), otherwise empty."}
+            },
+            required=[],
+            handler=show_branches,
+        ),
+        FunctionSchema(
+            name="show_about_raghad",
+            description=(
+                "Show the company story or the founder. Call it when she asks who Raghad Organics are, about the "
+                "company, its awards or ingredients philosophy, or about Dr. Raghad Al-Mharib."
+            ),
+            properties={
+                "section": {"type": "string", "enum": ["story", "founder"], "description": "story = the company; founder = Dr. Raghad."}
+            },
+            required=["section"],
+            handler=show_about_raghad,
+        ),
+        FunctionSchema(
+            name="go_to_home",
+            description="Take her back to the start. Call it when she asks to go back to the beginning or the main screen.",
+            properties={},
+            required=[],
+            handler=go_to_home,
+        ),
+        FunctionSchema(
+            name="start_booking_request",
+            description=(
+                "Open the aminotherapy booking request form on screen. Call it as soon as she says she wants to book "
+                "or reserve an aminotherapy session."
+            ),
+            properties={},
+            required=[],
+            handler=start_booking_request,
+        ),
+        FunctionSchema(
+            name="fill_booking_field",
+            description=(
+                "Write one answer into the booking request form while she watches. Call it right after she tells you "
+                "her name, phone number, city, hair type, hair length or preferred time."
+            ),
+            properties={
+                "field": {
+                    "type": "string",
+                    "enum": ["name", "phone", "city", "hair_type", "hair_length", "preferred_time"],
+                    "description": "Which answer she just gave.",
+                },
+                "value": {"type": "string", "description": "Her answer, cleaned up (phone as digits only)."},
+            },
+            required=["field", "value"],
+            handler=fill_booking_field,
+        ),
+        FunctionSchema(
+            name="submit_booking_request",
+            description=(
+                "Send the booking request to the team. Call it only after you read the details back to her and she "
+                "confirmed they are right."
+            ),
+            properties={},
+            required=[],
+            handler=submit_booking_request,
+        ),
+    ]
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -116,6 +429,24 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         logger.info(f"Unanswered question logged={saved}: {question}")
         await params.result_callback({"recorded": saved})
 
+    async def post_booking(fields: dict) -> bool:
+        payload = {**fields, "session_id": session_id, "source": "voice-bot"}
+        if not N8N_BOOKING_WEBHOOK_URL:
+            return False
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as http:
+                async with http.post(N8N_BOOKING_WEBHOOK_URL, json=payload) as resp:
+                    if resp.status == 200:
+                        logger.info(f"Booking request sent for {fields.get('name')}")
+                        return True
+                    logger.warning(f"Booking request failed: HTTP {resp.status} {await resp.text()}")
+        except Exception as e:
+            logger.warning(f"Booking request failed: {e}")
+        return False
+
+    screen = ScreenBridge()
+    tools = [log_unanswered_question, *build_screen_tools(screen, post_booking)]
+
     if AI_PROVIDER == "gemini":
         from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
         from pipecat.transcriptions.language import Language
@@ -132,7 +463,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         llm = GeminiLiveLLMService(
             api_key=GOOGLE_API_KEY,
             settings=GeminiLiveLLMService.Settings(**gemini_settings),
-            tools=[log_unanswered_question],
+            tools=tools,
         )
 
         context = LLMContext()
@@ -169,7 +500,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             settings=OpenAITTSService.Settings(voice="ballad"),
         )
 
-        context = LLMContext(tools=[log_unanswered_question])
+        context = LLMContext(tools=tools)
         user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
             context,
             user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
@@ -197,6 +528,14 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
+
+    # The browser answers screen commands with a "ui-result" client message.
+    screen.worker = worker
+
+    @worker.rtvi.event_handler("on_client_message")
+    async def on_client_message(rtvi, message):
+        if message.type == "ui-result":
+            screen.resolve(message.data)
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(worker)
@@ -232,8 +571,8 @@ def mount_raghad_ui():
     The stock Pipecat page stays available at /client/ as a fallback, and the
     WebRTC endpoint (/api/offer) is untouched, so both pages talk to the same bot.
     """
-    from fastapi.responses import RedirectResponse
-    from fastapi.staticfiles import StaticFiles
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse, RedirectResponse
 
     from pipecat.runner.run import app
 
@@ -241,6 +580,9 @@ def mount_raghad_ui():
     if not os.path.isdir(ui_dir):
         logger.warning(f"Branded UI folder not found ({ui_dir}); using the default /client/ page.")
         return
+    ui_root = os.path.realpath(ui_dir)
+    index_file = os.path.join(ui_root, "index.html")
+    no_cache = {"Cache-Control": "no-cache"}
 
     # Registered before the runner's own "/" route, so this one wins.
     @app.get("/", include_in_schema=False)
@@ -251,7 +593,19 @@ def mount_raghad_ui():
     async def raghad_no_slash():
         return RedirectResponse(url="/raghad/")
 
-    app.mount("/raghad", StaticFiles(directory=ui_dir, html=True), name="raghad_ui")
+    # The page is a single-page app with client-side routes (/raghad/products,
+    # /raghad/aminotherapy, ...). Real files are served as they are; any other
+    # path under /raghad/ gets index.html, and the router shows the right page.
+    @app.get("/raghad/{path:path}", include_in_schema=False)
+    async def raghad_ui(path: str):
+        if path:
+            target = os.path.realpath(os.path.join(ui_root, path))
+            if target.startswith(ui_root + os.sep) and os.path.isfile(target):
+                return FileResponse(target, headers=no_cache)
+            if os.path.splitext(path)[1]:  # a missing file, not a page
+                raise HTTPException(status_code=404)
+        return FileResponse(index_file, headers=no_cache)
+
     logger.info("Raghad Organics UI mounted at /raghad/  (original UI: /client/)")
 
 
