@@ -183,7 +183,11 @@ function onUserText(text, final) {
 function onBotText(text) {
   if (!text?.trim()) return;
   userEl = null;
-  if (botEl && els.transcript.lastElementChild === botEl) appendTo(botEl, text);
+  if (botEl && els.transcript.lastElementChild === botEl) {
+    // Some servers send a sentence and then the same text again; skip the repeat.
+    if (botEl.querySelector(".bubble").textContent.trim().endsWith(text.trim())) return;
+    appendTo(botEl, text);
+  }
   else botEl = addMessage("bot", text);
   els.dockLine.textContent = botEl.querySelector(".bubble").textContent;
 }

@@ -111,10 +111,13 @@ class ScreenBridge:
     def __init__(self):
         self.worker = None
         self._pending: dict[str, asyncio.Future] = {}
+        self.last_tool_at = 0.0  # when the last screen command (other than go_to_home) ran
 
     async def run(self, tool: str, args: dict, timeout: float = 3.0) -> dict:
         if self.worker is None:
             return {"error": "no_screen"}
+        if tool != "go_to_home":
+            self.last_tool_at = asyncio.get_running_loop().time()
         cmd_id = uuid.uuid4().hex[:10]
         fut = asyncio.get_running_loop().create_future()
         self._pending[cmd_id] = fut
@@ -219,6 +222,13 @@ def build_screen_tools(screen: ScreenBridge, post_booking) -> list:
         await params.result_callback({**r, "hint": hint})
 
     async def go_to_home(params: FunctionCallParams):
+        # Models sometimes "return home" right after showing something. Leaving the
+        # screen the caller is looking at would undo that, so ignore it shortly after.
+        if asyncio.get_running_loop().time() - screen.last_tool_at < 12:
+            await params.result_callback(
+                {"shown": False, "skipped": True, "hint": "خليناها على الشاشة الحالية. كمّلي الحكي بدون ما ترجعي للرئيسية."}
+            )
+            return
         r = await screen.run("go_to_home", {})
         hint = "رجعنا للصفحة الرئيسية. اسأليها بشو كمان فيكِ تساعديها." if r.get("shown") else NOT_SHOWN_HINT
         await params.result_callback({**r, "hint": hint})
@@ -350,7 +360,10 @@ def build_screen_tools(screen: ScreenBridge, post_booking) -> list:
         ),
         FunctionSchema(
             name="go_to_home",
-            description="Take her back to the start. Call it when she asks to go back to the beginning or the main screen.",
+            description=(
+                "Take her back to the start. Call it ONLY when she explicitly asks to go back to the beginning or the "
+                "main screen. Never call it on your own, and never right after another show or open tool."
+            ),
             properties={},
             required=[],
             handler=go_to_home,
