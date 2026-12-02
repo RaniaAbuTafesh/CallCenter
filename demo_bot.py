@@ -314,9 +314,82 @@ def add_deploy_routes():
     logger.info(f"Password protection is on (username: {username}).")
 
 
+def load_cloudflare_turn():
+    """Use Cloudflare TURN when CLOUDFLARE_TURN_KEY_ID / CLOUDFLARE_TURN_API_TOKEN are set.
+
+    Fetches short-lived TURN credentials once at startup and puts them in
+    PIPECAT_ICE_SERVERS, which both the bot (server side) and the web page
+    (via /raghad-config) read. Must run before the runner parses its arguments.
+    Without these variables, PIPECAT_ICE_SERVERS is used as it is.
+    """
+    import json
+    import urllib.request
+
+    key_id = os.getenv("CLOUDFLARE_TURN_KEY_ID", "").strip()
+    token = os.getenv("CLOUDFLARE_TURN_API_TOKEN", "").strip()
+    if not key_id or not token:
+        return
+
+    url = f"https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"
+    data = None
+    for ttl in (172800, 86400):  # 48h, falling back to 24h
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"ttl": ttl}).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode())
+            break
+        except Exception as e:
+            logger.warning(f"Cloudflare TURN request (ttl={ttl}) failed: {e}")
+    if not data:
+        logger.error("Could not get Cloudflare TURN credentials; keeping PIPECAT_ICE_SERVERS as it is.")
+        return
+
+    servers = data.get("iceServers") or []
+    if isinstance(servers, dict):
+        servers = [servers]
+    flat = []
+    for entry in servers:
+        urls = entry.get("urls") or []
+        if isinstance(urls, str):
+            urls = [urls]
+        for u in urls:
+            if u.split("?")[0].rsplit(":", 1)[-1] == "53":  # port 53 is blocked by browsers
+                continue
+            item = {"urls": u}
+            if entry.get("username"):
+                item["username"] = entry["username"]
+                item["credential"] = entry.get("credential", "")
+            flat.append(item)
+
+    # The server side only uses the first TURN address, so put TCP first
+    # (cloud hosts like Render/Railway have no UDP), then TLS, then the rest.
+    def rank(item):
+        u = item["urls"]
+        if u.startswith("turn:") and "transport=tcp" in u:
+            return 0
+        if u.startswith("turns:"):
+            return 1
+        if u.startswith("turn:"):
+            return 2
+        return 3
+
+    flat.sort(key=rank)
+    if not any(i["urls"].startswith(("turn:", "turns:")) for i in flat):
+        logger.error("Cloudflare returned no TURN addresses; keeping PIPECAT_ICE_SERVERS as it is.")
+        return
+    os.environ["PIPECAT_ICE_SERVERS"] = json.dumps(flat)
+    logger.info(f"Using Cloudflare TURN ({len(flat)} addresses, first: {flat[0]['urls']})")
+
+
 if __name__ == "__main__":
     from pipecat.runner.run import main
 
+    load_cloudflare_turn()
     add_deploy_routes()
     mount_raghad_ui()
     main()

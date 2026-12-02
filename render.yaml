@@ -17,3 +17,7 @@ services:
         sync: false
       - key: PIPECAT_ICE_SERVERS
         sync: false
+      - key: CLOUDFLARE_TURN_KEY_ID
+        sync: false
+      - key: CLOUDFLARE_TURN_API_TOKEN
+        sync: false
