@@ -323,6 +323,7 @@ def load_cloudflare_turn():
     Without these variables, PIPECAT_ICE_SERVERS is used as it is.
     """
     import json
+    import urllib.error
     import urllib.request
 
     key_id = os.getenv("CLOUDFLARE_TURN_KEY_ID", "").strip()
@@ -336,13 +337,21 @@ def load_cloudflare_turn():
         req = urllib.request.Request(
             url,
             data=json.dumps({"ttl": ttl}).encode(),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                # Cloudflare can reject the default "Python-urllib" user agent.
+                "User-Agent": "raghad-voice-assistant/1.0",
+            },
             method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode())
             break
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")[:300]
+            logger.warning(f"Cloudflare TURN request (ttl={ttl}) failed: HTTP {e.code} {body}")
         except Exception as e:
             logger.warning(f"Cloudflare TURN request (ttl={ttl}) failed: {e}")
     if not data:
